@@ -21,7 +21,7 @@ class NvidiaCredentialRuntimeTest {
         MessageDigest.getInstance("SHA-256").digest(it.toByteArray()).joinToString("") { b -> "%02x".format(b) }
     }
     private fun isolated() {
-        assumeFalse(vault.contains("key") || vault.contains("chat_history"))
+        assumeFalse(vault.all.isNotEmpty())
         assumeFalse(context.getSharedPreferences("account", Context.MODE_PRIVATE).contains("session"))
     }
     private inline fun preservedSettings(body: () -> Unit) {

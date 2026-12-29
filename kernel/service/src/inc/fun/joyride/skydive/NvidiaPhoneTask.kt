@@ -3,6 +3,7 @@ package inc.`fun`.joyride.skydive
 import android.accessibilityservice.AccessibilityService
 import android.app.KeyguardManager
 import android.content.Context
+import android.content.ComponentName
 import android.content.Intent
 import android.graphics.Rect
 import android.os.Looper
@@ -36,7 +37,9 @@ internal object NvidiaPhoneTask {
         SETTINGS("Android Settings", listOf("com.android.settings"), "android settings", "phone settings", "फोन सेटिंग");
     }
     enum class Kind { OPEN, HOME, BACK, SCROLL_UP, SCROLL_DOWN, TAP }
-    internal class Command internal constructor(val kind: Kind, val app: App? = null, val label: String? = null) {
+    internal data class InstalledLauncher(val label: String, val pkg: String, val activity: String)
+    internal class Command internal constructor(val kind: Kind, val app: App? = null, val label: String? = null,
+                                                val installed: InstalledLauncher? = null) {
         internal val used = AtomicBoolean()
     }
     private val names = App.entries.flatMap { a -> a.aliases.map { it to a } }.toMap()
@@ -68,6 +71,53 @@ internal object NvidiaPhoneTask {
         }
         return null
     }
+    /** The model proposal path deliberately uses parse(), never this local resolver.
+     * User-typed exact launcher names are resolved only on an explicit Review gesture. */
+    fun parseInstalled(context: Context, raw: String): Command? {
+        parse(raw)?.let { return it }
+        val name = explicitLauncherName(raw) ?: return null
+        val candidate = resolveInstalled(context, name) ?: return null
+        return Command(Kind.OPEN, installed = candidate)
+    }
+
+    internal fun explicitLauncherName(raw: String): String? {
+        if (raw.length !in 3..120 || raw.any { it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt() || it in listOf('`','"','\'','“','”') }) return null
+        val lower = raw.trim().replace(Regex(" +"), " ").trimEnd('.', '!', '।').trimEnd().lowercase(Locale.ROOT)
+        val match = exactOpen.matchEntire(lower) ?: return null
+        val name = match.groupValues.drop(1).firstOrNull { it.isNotEmpty() } ?: return null
+        if (name.length !in 1..80 || name.any { it in listOf('/', ':', '@', ';', '?', '|', '\\', '&', '<', '>') } ||
+            Regex("(?i)(?:\\s+(?:and|then|aur|after|और|फिर)\\s+|(?:^| )open(?: |$))").containsMatchIn(name) ||
+            Regex("[a-z][a-z0-9_]*(?:\\.[a-z0-9_]+){2,}").matches(name)) return null
+        return name
+    }
+    private val protectedLaunchers = setOf(
+        "com.android.systemui", "com.android.settings", "com.android.permissioncontroller",
+        "com.google.android.permissioncontroller", "com.android.packageinstaller",
+        "com.google.android.packageinstaller", "com.android.credentials", "com.android.shell",
+        "com.google.android.gms",
+    )
+    internal fun uniqueLauncher(name: String, candidates: List<InstalledLauncher>, ourPackage: String): InstalledLauncher? {
+        val normalized = name.trim().lowercase(Locale.ROOT)
+        val matches = candidates.filter {
+            it.pkg != ourPackage && it.pkg !in protectedLaunchers &&
+                it.label.length in 1..80 && it.label.none { char -> char.isISOControl() || Character.getType(char) == Character.FORMAT.toInt() } &&
+                it.label.trim().lowercase(Locale.ROOT) == normalized
+        }.distinctBy { it.pkg to it.activity }
+        // Ambiguous names or duplicate launcher activities require manual selection.
+        return matches.singleOrNull()
+    }
+    private fun resolveInstalled(context: Context, name: String): InstalledLauncher? = runCatching {
+        val pm = context.packageManager
+        val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val candidates = pm.queryIntentActivities(query, 0).mapNotNull { info ->
+            val component = info.activityInfo ?: return@mapNotNull null
+            if (!component.enabled || !component.exported || !component.applicationInfo.enabled) return@mapNotNull null
+            val label = info.loadLabel(pm).toString().trim()
+            if (!label.equals(name, ignoreCase = true)) return@mapNotNull null
+            InstalledLauncher(label, component.packageName, component.name)
+        }
+        uniqueLauncher(name, candidates, context.packageName)
+    }.getOrNull()
     /** Exact safe navigation labels, not arbitrary buttons whose captions might hide a
      * purchase, permission, external communication, or destructive action. */
     private val navigationLabels = mapOf(
@@ -108,7 +158,8 @@ internal object NvidiaPhoneTask {
     fun clearBinding() { anchor = null }
     fun describe(command: Command): String {
         val action = when (command.kind) {
-            Kind.OPEN -> "Open " + command.app?.title
+            Kind.OPEN -> command.installed?.let { "Open " + it.label + " (" + it.pkg + ")" }
+                ?: ("Open " + command.app?.title)
             Kind.HOME -> "Go to the Android Home screen"
             Kind.BACK -> "Go back"
             Kind.SCROLL_UP -> "Scroll up"
@@ -151,6 +202,17 @@ internal object NvidiaPhoneTask {
         if (!command.used.compareAndSet(false, true)) return "This action has already been used; confirm a new command."
         try {
             if (command.kind == Kind.OPEN) {
+                command.installed?.let { reviewed ->
+                    val fresh = resolveInstalled(ax, reviewed.label)
+                    if (fresh != reviewed) return "That installed launcher changed or is ambiguous. Review the app again."
+                    // A fresh, exported Android launcher matching the exact user-confirmed
+                    // package/activity only. No URI, extras, app contents or follow-up actions.
+                    val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                        .setComponent(ComponentName(fresh.pkg, fresh.activity)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    ax.startActivity(launcher)
+                    clearBinding()
+                    return "Opening " + fresh.label + " on your phone."
+                }
                 val app = command.app ?: return "Choose a supported app."
                 for (pkg in app.packages) {
                     val launcher = ax.packageManager.getLaunchIntentForPackage(pkg) ?: continue

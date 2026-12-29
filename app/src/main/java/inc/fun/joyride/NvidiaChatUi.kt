@@ -125,6 +125,11 @@ internal object NvidiaChatUi {
         micCallbacks.remove(a)
         dialogs.remove(a)?.let { parent -> dismissConfirmation(parent); parent.dismiss() }
     }
+    /** Memory/key changes invalidate every other provider view, including a
+     * floating Activity's visible history, speech and in-flight callback. */
+    private fun retireOtherDialogs(current: Activity) {
+        dialogs.keys.toList().filter { it !== current }.forEach(::close)
+    }
 
     private fun Activity.freshDialog(): Dialog {
         // One provider surface at a time. A new explicit entry retires the old one.
@@ -224,6 +229,41 @@ internal object NvidiaChatUi {
         confirmation.getButton(AlertDialog.BUTTON_NEGATIVE)?.filterTouchesWhenObscured = true
     }
 
+    private fun languageLabel(value: NvidiaCore.MemoryLanguage) = when (value) {
+        NvidiaCore.MemoryLanguage.AUTO -> "Automatic"
+        NvidiaCore.MemoryLanguage.HINDI -> "Hindi (हिन्दी)"
+        NvidiaCore.MemoryLanguage.ENGLISH -> "English"
+        NvidiaCore.MemoryLanguage.HINGLISH -> "Hinglish"
+    }
+    private fun detailLabel(value: NvidiaCore.MemoryDetail) = when (value) {
+        NvidiaCore.MemoryDetail.ADAPTIVE -> "Adaptive"
+        NvidiaCore.MemoryDetail.CONCISE -> "Concise"
+        NvidiaCore.MemoryDetail.DETAILED -> "Detailed"
+    }
+    private fun Activity.memoryChoice(description: String, labels: List<String>): Spinner =
+        Spinner(this, Spinner.MODE_DROPDOWN).apply {
+            contentDescription = description
+            minimumHeight = dp(48)
+            background = rounded(canvas, 16, outline)
+            setPopupBackgroundDrawable(rounded(panel, 14, outline))
+            filterTouchesWhenObscured = true
+            adapter = object : ArrayAdapter<String>(this@memoryChoice, android.R.layout.simple_spinner_item, labels) {
+                override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
+                    (super.getView(position, convertView, parent) as TextView).apply {
+                        setTextColor(ink); textSize = 15f
+                        text = labels[position] + "  ▾"
+                        minimumHeight = this@memoryChoice.dp(48)
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(this@memoryChoice.dp(12), 0, this@memoryChoice.dp(12), 0)
+                    }
+                override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View =
+                    (super.getDropDownView(position, convertView, parent) as TextView).apply {
+                        setTextColor(ink); setBackgroundColor(panel); textSize = 15f
+                        minimumHeight = this@memoryChoice.dp(48)
+                    }
+            }.apply { setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+        }
+
     fun settings(a: Activity, onConnected: (() -> Unit)? = null, onClosed: (() -> Unit)? = null): Dialog? {
         if (a.isFinishing || a.isDestroyed) return null
         val dialog = a.freshDialog()
@@ -263,12 +303,13 @@ internal object NvidiaChatUi {
         }
         content.addView(input, fill, wrap)
         content.addGap(8)
-        content.addView(a.text("The key is encrypted on this device. Saving does not test the network. Replacing or removing a key also clears remembered chat. Messages you send go to NVIDIA; the phone screen is not sent by text chat.", 13, quiet))
+        content.addView(a.text("The key is encrypted on this device. Saving does not test the network. Replacing or removing a key also clears remembered chat and turns off memory opt-ins. Local language/detail choices stay until Clear memory. Messages you send go to NVIDIA; the phone screen is not sent by text chat.", 13, quiet))
         content.addGap(16)
         lateinit var floating: Switch
         lateinit var clear: Button
         lateinit var cancel: Button
         lateinit var retry: Button
+        var reloadMemory: (() -> Unit)? = null
         fun refreshKeyState() {
             val state = NvidiaCore.keyState(a)
             badge.text = when (state) {
@@ -281,17 +322,27 @@ internal object NvidiaChatUi {
             floating.visibility = if (state == NvidiaCore.KeyState.READY) View.VISIBLE else View.GONE
             cancel.text = if (state == NvidiaCore.KeyState.READY &&
                 (onConnected != null || !NvidiaCore.isNvidiaSelected(a))) "Use saved key" else "Close"
+            reloadMemory?.invoke()
         }
         clear = a.button("Remove saved key") {
-            a.confirm(dialog, "Remove NVIDIA key?", "This removes the saved key and the encrypted local chat history from this device. You can add another key later.", "Remove") {
+            a.confirm(dialog, "Remove NVIDIA key?", "This removes the saved key and local remembered chats, and turns off memory and response-preference opt-ins. Local language/detail choices stay until Clear memory. It does not delete data NVIDIA may already have received.", "Remove") {
                 try {
+                    retireOtherDialogs(a)
                     NvidiaCore.clearKey(a)
                     NvidiaFloatingShortcut.setEnabled(a, false)
                     input.text.clear()
                     floating.isChecked = false
                     refreshKeyState()
                     Toast.makeText(a, "Saved key removed", Toast.LENGTH_SHORT).show()
-                } catch (_: Exception) { badge.text = "Could not remove the key. Try again." }
+                } catch (issue: NvidiaCore.SaveIssue) {
+                    NvidiaFloatingShortcut.setEnabled(a, false)
+                    refreshKeyState()
+                    badge.text = issue.message ?: "Could not confirm key removal. Retry explicitly."
+                } catch (_: Exception) {
+                    NvidiaFloatingShortcut.setEnabled(a, false)
+                    refreshKeyState()
+                    badge.text = "Could not confirm key removal. Try again."
+                }
             }
         }
         content.addView(clear, fill, wrap)
@@ -323,6 +374,138 @@ internal object NvidiaChatUi {
         }
         content.addView(floating, fill, wrap)
         content.addView(a.text("Use the original Joy cursor in NVIDIA mode. Hold it still for five seconds to open Ask AI. A tap does nothing. It is hidden in ChatGPT mode and on protected screens.", 13, muted))
+        content.addGap(20)
+        val memoryCard = LinearLayout(a).apply {
+            orientation = LinearLayout.VERTICAL
+            background = a.rounded(canvas, 18, outline)
+            setPadding(a.dp(14), a.dp(12), a.dp(14), a.dp(14))
+        }
+        content.addView(memoryCard, fill, wrap)
+        memoryCard.addView(a.text("Memory & response preferences", 17, ink, 600).apply { isAccessibilityHeading = true })
+        memoryCard.addGap(5)
+        memoryCard.addView(a.text("Both options are off by default. Settings are local and tied to this NVIDIA key; no changes apply until you tap Save memory settings.", 13, quiet))
+        val memoryStatus = a.text("", 13, muted, 500).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        memoryCard.addGap(8)
+        memoryCard.addView(memoryStatus, fill, wrap)
+        fun memorySwitch(label: String) = Switch(a).apply {
+            text = label
+            setTextColor(ink); textSize = 15f
+            minimumHeight = a.dp(48)
+            filterTouchesWhenObscured = true
+        }
+        val rememberSwitch = memorySwitch("Remember chat history")
+        memoryCard.addView(rememberSwitch, fill, wrap)
+        memoryCard.addView(a.text("When enabled, recent saved chats (including previous saved chats) may be sent with a new message to NVIDIA for context. Off means new turns are not saved or reused; old local chats remain until you clear them. Avoid storing passwords or other sensitive details; filtering is best-effort.", 13, quiet))
+        memoryCard.addGap(12)
+        val prefsSwitch = memorySwitch("Use response preferences")
+        memoryCard.addView(prefsSwitch, fill, wrap)
+        memoryCard.addView(a.text("Only the selected reply language and detail level will be included with new chat prompts. No device or app inventory is included.", 13, quiet))
+        memoryCard.addGap(8)
+        val languages = NvidiaCore.MemoryLanguage.entries
+        val details = NvidiaCore.MemoryDetail.entries
+        memoryCard.addView(a.text("Reply language", 13, muted))
+        val languagePicker = a.memoryChoice("Reply language", languages.map(::languageLabel))
+        memoryCard.addView(languagePicker, fill, wrap)
+        memoryCard.addGap(6)
+        memoryCard.addView(a.text("Reply detail", 13, muted))
+        val detailPicker = a.memoryChoice("Reply detail", details.map(::detailLabel))
+        memoryCard.addView(detailPicker, fill, wrap)
+        memoryCard.addGap(8)
+        val preview = a.text("", 13, quiet).apply {
+            background = a.rounded(tile, 14)
+            setPadding(a.dp(10), a.dp(9), a.dp(10), a.dp(9))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        memoryCard.addView(preview, fill, wrap)
+        var savedMemory = NvidiaCore.MemoryPreferences()
+        var isUpdatingMemory = false
+        var memoryReady = false
+        lateinit var saveMemory: Button
+        fun draftMemory() = NvidiaCore.MemoryPreferences(
+            rememberChat = rememberSwitch.isChecked,
+            usePreferences = prefsSwitch.isChecked,
+            language = languages[languagePicker.selectedItemPosition.coerceIn(0, languages.lastIndex)],
+            detail = details[detailPicker.selectedItemPosition.coerceIn(0, details.lastIndex)]
+        )
+        fun updateMemoryPreview() {
+            if (isUpdatingMemory) return
+            val draft = draftMemory()
+            val changed = draft != savedMemory
+            languagePicker.isEnabled = memoryReady && draft.usePreferences
+            detailPicker.isEnabled = memoryReady && draft.usePreferences
+            saveMemory.isEnabled = memoryReady && changed
+            preview.text = (if (changed) "Unsaved preview: " else "Current preferences: ") +
+                (if (draft.rememberChat) "Remember chats · " else "Do not remember chats · ") +
+                (if (draft.usePreferences) "${languageLabel(draft.language)}, ${detailLabel(draft.detail)}"
+                 else "No response preferences sent")
+        }
+        val selection = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) { updateMemoryPreview() }
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
+        }
+        fun loadMemoryState(message: String? = null) {
+            isUpdatingMemory = true
+            memoryReady = NvidiaCore.keyState(a) == NvidiaCore.KeyState.READY
+            savedMemory = runCatching { NvidiaCore.memoryPreferences(a) }.getOrDefault(NvidiaCore.MemoryPreferences())
+            rememberSwitch.isEnabled = memoryReady
+            prefsSwitch.isEnabled = memoryReady
+            rememberSwitch.isChecked = savedMemory.rememberChat
+            prefsSwitch.isChecked = savedMemory.usePreferences
+            languagePicker.setSelection(languages.indexOf(savedMemory.language).coerceAtLeast(0))
+            detailPicker.setSelection(details.indexOf(savedMemory.detail).coerceAtLeast(0))
+            memoryStatus.text = message ?: if (memoryReady)
+                "Saved: Memory ${if (savedMemory.rememberChat) "on" else "off"} · Response preferences ${if (savedMemory.usePreferences) "on" else "off"}"
+            else "Save or unlock a NVIDIA key to change these settings. Local memory can still be cleared."
+            isUpdatingMemory = false
+            updateMemoryPreview()
+        }
+        fun applyMemory(draft: NvidiaCore.MemoryPreferences) {
+            if (!dialog.isShowing || dialogs[a] !== dialog || a.isFinishing || a.isDestroyed) return
+            try {
+                retireOtherDialogs(a)
+                NvidiaCore.saveMemoryPreferences(a, draft)
+                loadMemoryState("Memory settings saved locally.")
+            } catch (issue: NvidiaCore.MemoryIssue) {
+                loadMemoryState(issue.message ?: "Could not save memory settings. Try again.")
+            } catch (_: Exception) {
+                loadMemoryState("Could not save memory settings. Try again.")
+            }
+        }
+        memoryCard.addGap(10)
+        saveMemory = a.button("Save memory settings", accent = true) {
+            val draft = draftMemory()
+            if (draft.rememberChat && !savedMemory.rememberChat) {
+                a.confirm(dialog, "Include previous saved chats?",
+                    "Turning memory on lets recent encrypted local chat history, including older retained chats, accompany future text prompts sent to NVIDIA. You can turn memory off later or clear local memory.", "Enable memory") {
+                    applyMemory(draft)
+                }
+            } else applyMemory(draft)
+        }
+        memoryCard.addView(saveMemory, fill, wrap)
+        rememberSwitch.setOnCheckedChangeListener { _, _ -> updateMemoryPreview() }
+        prefsSwitch.setOnCheckedChangeListener { _, _ -> updateMemoryPreview() }
+        languagePicker.onItemSelectedListener = selection
+        detailPicker.onItemSelectedListener = selection
+        memoryCard.addGap(14)
+        memoryCard.addView(a.button("Clear memory") {
+            a.confirm(dialog, "Clear local memory?",
+                "Delete remembered chat history and saved response preferences on this device. The API key stays saved. This does not delete messages already sent to NVIDIA or guarantee erasure from device backups or storage hardware.", "Clear memory") {
+                try {
+                    retireOtherDialogs(a)
+                    val result = NvidiaCore.clearMemory(a)
+                    loadMemoryState(result.text)
+                } catch (issue: NvidiaCore.MemoryIssue) {
+                    loadMemoryState(issue.message ?: "Could not clear all local memory. Try again.")
+                } catch (_: Exception) {
+                    loadMemoryState("Could not clear all local memory. Try again.")
+                }
+            }
+        }, fill, wrap)
+        memoryCard.addGap(4)
+        memoryCard.addView(a.text("Clear local memory does not remove your API key or delete data from NVIDIA servers.", 13, muted))
+        reloadMemory = { loadMemoryState() }
         body.addGap(12)
         val row = LinearLayout(a).apply { orientation = LinearLayout.HORIZONTAL }
         cancel = a.button("Close") {
@@ -341,6 +524,7 @@ internal object NvidiaChatUi {
         fun saveEnteredKey(entered: String) {
             if (!dialog.isShowing || a.isFinishing || a.isDestroyed) return
             try {
+                retireOtherDialogs(a)
                 NvidiaCore.saveKey(a, entered)
                 input.text.clear()
                 accepted = true
@@ -365,7 +549,7 @@ internal object NvidiaChatUi {
             if (entered.isEmpty()) {
                 badge.text = if (NvidiaCore.hasKey(a)) "Paste a replacement key, or use the saved key." else "Enter your API key."
             } else if (NvidiaCore.keyState(a) != NvidiaCore.KeyState.MISSING) {
-                a.confirm(dialog, "Replace saved key?", "Replacing the key also clears remembered local chat to keep accounts separate.", "Replace") {
+                a.confirm(dialog, "Replace saved key?", "Replacing the key clears remembered local chat and disables both opt-ins to keep accounts separate. Your local language/detail choices stay editable until Clear memory.", "Replace") {
                     saveEnteredKey(entered)
                 }
             } else saveEnteredKey(entered)
@@ -405,6 +589,12 @@ internal object NvidiaChatUi {
         var confirmedPhoneAction = false
         var lastAnswer: String? = null
         var generation = 0L
+        // Snapshot prior local history once. Current turns are rendered in
+        // chronological order from this dialog's bounded UI-only cache, rather
+        // than mixing durable history and unsaved responses after every reply.
+        var priorHistory = runCatching { NvidiaCore.history(a) }.getOrDefault(JSONArray())
+        val sessionTurns = NvidiaVisibleTurns()
+        val memoryPrefs = runCatching { NvidiaCore.memoryPreferences(a) }.getOrDefault(NvidiaCore.MemoryPreferences())
         val status = a.text("Ready", 13, muted).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
@@ -479,7 +669,12 @@ internal object NvidiaChatUi {
                 summary.text = "Phone commands · one confirmed action at a time. Say or type a supported action, then confirm it. Sensitive or unsupported actions must be done manually. No screen is sent to NVIDIA in this mode."
                 input.hint = "e.g. open YouTube"
             } else {
-                summary.text = "NVIDIA text chat · encrypted local history. Tap Mic once to start a voice conversation: recognized text and recent chat are sent to NVIDIA, replies read by installed offline voice. Audio and screen are not sent. Stop anytime; voice ends on silence, leaving, or after 10 minutes."
+                val memory = if (memoryPrefs.rememberChat)
+                    "Memory on: recent saved chats may accompany new messages." else
+                    "Memory off: new chat turns are not saved or reused. Up to 10 recent visible turns stay only in this open chat."
+                val prefs = if (memoryPrefs.usePreferences)
+                    " Preferences: ${languageLabel(memoryPrefs.language)} · ${detailLabel(memoryPrefs.detail)}." else ""
+                summary.text = "NVIDIA text chat · $memory$prefs Tap Mic once for voice. Recognized text is sent to NVIDIA. Audio and screen are not sent. Stop anytime; ends on silence, leaving, or after 10 minutes."
                 input.hint = "Message Joy"
             }
         }
@@ -516,8 +711,8 @@ internal object NvidiaChatUi {
         fun showHistory() {
             feed.removeAllViews()
             lastAnswer = null
-            val records = runCatching { NvidiaCore.history(a) }.getOrDefault(JSONArray())
-            if (records.length() == 0) {
+            val records = priorHistory
+            if (records.length() == 0 && sessionTurns.isEmpty()) {
                 val empty = LinearLayout(a).apply {
                     orientation = LinearLayout.VERTICAL
                     gravity = Gravity.CENTER
@@ -538,6 +733,13 @@ internal object NvidiaChatUi {
                 feed.addView(empty, fill, wrap)
                 return
             }
+            if (records.length() > 0) {
+                feed.addView(a.text(
+                    if (memoryPrefs.rememberChat) "Previous local chats · memory enabled" else
+                        "Previously saved local chats · not included in new messages while memory is off",
+                    12, muted
+                ), fill, wrap)
+            }
             for (i in 0 until records.length()) {
                 val item = records.optJSONObject(i) ?: continue
                 val role = item.optString("role")
@@ -546,6 +748,16 @@ internal object NvidiaChatUi {
                 val user = role == "user"
                 if (!user) lastAnswer = value
                 bubble(if (user) "You" else "Joy", value, user, item.optString("model").takeIf { it.isNotBlank() })
+            }
+            if (!sessionTurns.isEmpty()) {
+                feed.addView(a.text("Current chat", 12, muted), fill, wrap)
+                sessionTurns.snapshot().forEach { turn ->
+                    bubble("You", turn.prompt, true)
+                    val storage = if (turn.remembered) "Remembered locally"
+                        else if (memoryPrefs.rememberChat) "History not confirmed saved" else "Current session only"
+                    bubble("Joy", turn.answer, false, listOfNotNull(turn.model, storage).joinToString(" · "))
+                    lastAnswer = turn.answer
+                }
             }
         }
         fun showPhoneHints() {
@@ -556,7 +768,7 @@ internal object NvidiaChatUi {
                 background = a.rounded(tile, 20)
                 addView(a.text("Ask Joy to do one thing", 19, ink, 600).apply { isAccessibilityHeading = true })
                 addGap(6)
-                addView(a.text("Type or dictate a supported command, then review its exact action. For other requests, you may ask NVIDIA for a single suggestion; nothing executes without confirmation.", 14, quiet))
+                addView(a.text("Type or dictate a supported command, or say “open” and an exact installed app name. The match is local; the app list is never sent. Review the exact action before confirmation; model suggestions are limited separately.", 14, quiet))
                 addGap(10)
                 for (example in listOf("Open YouTube", "Home", "Scroll down", "Tap Search")) {
                     addView(a.button(example) { input.setText(example); input.setSelection(input.length()) }, fill, wrap)
@@ -725,8 +937,13 @@ internal object NvidiaChatUi {
                 status.text = "Stop the active ChatGPT session before a separate NVIDIA phone action."
                 return
             }
-            val command = NvidiaPhoneTask.parse(prompt)
-            if (command != null) confirmCommand(command) else proposeCommand(prompt)
+            // Only actual user input reaches installed-app matching. A generated proposal
+            // uses the fixed local parser above; it never sees the installed-app inventory.
+            val command = NvidiaPhoneTask.parse(prompt) ?: NvidiaPhoneTask.parseInstalled(a, prompt)
+            if (command != null) confirmCommand(command)
+            else if (NvidiaPhoneTask.explicitLauncherName(prompt) != null)
+                status.text = "No unique installed launcher matches that exact name. Type its displayed app name or open it manually."
+            else proposeCommand(prompt)
         }
         reviewSpokenCommand = ::reviewCommand
         fun submitChat(prompt: String, spokenTicket: Long? = null) {
@@ -743,14 +960,14 @@ internal object NvidiaChatUi {
             pending = true
             voiceRequest = spokenTicket != null
             input.text.clear()
-            if (runCatching { NvidiaCore.history(a).length() }.getOrDefault(0) == 0) feed.removeAllViews()
+            if (sessionTurns.isEmpty() && priorHistory.length() == 0) feed.removeAllViews()
             bubble("You", prompt, true)
             status.text = "Waiting for NVIDIA…"
             refreshControls()
             var partialBubble: TextView? = null
             thread(name = "NVIDIA chat") {
                 val result = runCatching {
-                    NvidiaCore.chat(a.applicationContext, prompt, reservation = reservation, remember = true,
+                    NvidiaCore.chat(a.applicationContext, prompt, reservation = reservation, remember = memoryPrefs.rememberChat,
                         onPartial = { cumulative ->
                             a.runOnUiThread {
                                 if (actualActive() && ticket == generation && pending) {
@@ -775,25 +992,24 @@ internal object NvidiaChatUi {
                     }
                     pending = false
                     voiceRequest = false
-                    showHistory()
                     if (result == null || !result.ok) {
+                        showHistory()
                         if (spokenTicket != null) stopVoice()
                         status.text = result?.text ?: "Could not get a response. Check your connection, model access and limits."
                         if (input.text.isEmpty()) input.setText(prompt)
                     } else {
-                        val saved = runCatching { NvidiaCore.history(a) }.getOrDefault(JSONArray())
-                        val tail = saved.optJSONObject(saved.length() - 1)
-                        val previous = saved.optJSONObject(saved.length() - 2)
-                        val persisted = tail?.optString("content") == result.text &&
-                            previous?.optString("content") == prompt
-                        if (!persisted) {
-                            if (saved.length() == 0) feed.removeAllViews()
-                            bubble("You", prompt, true)
-                            bubble("Joy", result.text, false, result.model)
-                        }
+                        // Core reports a verified durable write. Keep the actual
+                        // returned turn in the visible cache independently of storage.
+                        val persisted = result.remembered
+                        sessionTurns.add(NvidiaVisibleTurn(prompt, result.text, result.model, persisted))
+                        showHistory()
                         lastAnswer = result.text
                         status.text = (result.model?.let { "Answered by $it" } ?: "Reply received") +
-                            if (persisted) "" else " · local history not saved"
+                            when {
+                                persisted -> " · remembered locally"
+                                memoryPrefs.rememberChat -> " · history not confirmed saved"
+                                else -> " · current chat only"
+                            }
                         if (spokenTicket != null) {
                             if (safeAudioForeground() && voice.reply(spokenTicket)) {
                                 speech.speak(result.text) { completed ->
@@ -931,11 +1147,30 @@ internal object NvidiaChatUi {
             })
         }
         clearChat = a.button("Clear history") {
-            a.confirm(dialog, "Clear local chat history?", "This removes the chat history saved on this device.", "Clear") {
-                NvidiaCore.clearHistory(a)
+            a.confirm(dialog, "Clear local chat history?",
+                "Remove visible and saved local chat turns from this device. This does not delete messages already sent to NVIDIA or guarantee erasure from device backups or storage hardware. API key and response preferences stay saved.", "Clear") {
+                clearPermissionRequest()
+                stopVoice()
+                generation++
+                retireOtherDialogs(a)
+                NvidiaCore.cancel()
+                sessionTurns.clear()
                 lastAnswer = null
-                showHistory()
-                status.text = "Local history cleared"
+                input.text.clear()
+                try {
+                    NvidiaCore.clearHistory(a)
+                    priorHistory = JSONArray()
+                    showHistory()
+                    status.text = "Local chat history cleared; NVIDIA data is not deleted."
+                } catch (issue: NvidiaCore.MemoryIssue) {
+                    priorHistory = runCatching { NvidiaCore.history(a) }.getOrDefault(JSONArray())
+                    showHistory()
+                    status.text = issue.message ?: "Could not confirm complete local history removal."
+                } catch (_: Exception) {
+                    priorHistory = runCatching { NvidiaCore.history(a) }.getOrDefault(JSONArray())
+                    showHistory()
+                    status.text = "Visible chat cleared. Could not clear all saved local history; retry."
+                }
                 refreshControls()
             }
         }
@@ -999,6 +1234,9 @@ internal object NvidiaChatUi {
             dismissConfirmation(dialog)
             clearPermissionRequest()
             voice.stop()
+            sessionTurns.clear()
+            priorHistory = JSONArray()
+            lastAnswer = null
             main.removeCallbacks(sessionExpires)
             main.removeCallbacks(awaitPrevious)
             dialog.window?.decorView?.viewTreeObserver?.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(focusListener)
@@ -1055,4 +1293,21 @@ private class NvidiaRmsMeter(context: Context) : View(context) {
         }
         if (animated && moving && isShown) postInvalidateOnAnimation()
     }
+}
+
+/** Bounded, dialog-owned display cache, never supplied to the transport or written to storage. */
+internal data class NvidiaVisibleTurn(val prompt: String, val answer: String, val model: String?, val remembered: Boolean)
+internal class NvidiaVisibleTurns(private val maxTurns: Int = 10, private val maxChars: Int = 80_000) {
+    private val turns = ArrayDeque<NvidiaVisibleTurn>()
+    fun isEmpty() = turns.isEmpty()
+    fun snapshot(): List<NvidiaVisibleTurn> = turns.toList()
+    fun add(turn: NvidiaVisibleTurn) {
+        turns.addLast(turn)
+        // Always keep the latest actual reply even if it alone exceeds the soft
+        // display limit. Earlier turns are evicted first.
+        while (turns.size > maxTurns ||
+            (turns.size > 1 && turns.sumOf { it.prompt.length + it.answer.length } > maxChars))
+            turns.removeFirst()
+    }
+    fun clear() = turns.clear()
 }

@@ -15,6 +15,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import org.json.JSONTokener
@@ -25,9 +26,17 @@ import javax.crypto.spec.GCMParameterSpec
 
 /** Independent NVIDIA account; no OpenAI session and no microphone/screen sharing in chat(). */
 internal object NvidiaCore {
-    data class Result(val ok: Boolean, val text: String, val model: String? = null)
+    data class Result(val ok: Boolean, val text: String, val model: String? = null, val remembered: Boolean = false)
     private const val origin = "https://integrate.api.nvidia.com/v1"
     private const val alias = "joyride_nvidia_key_v1"
+    private const val historyAlias = "joyride_nvidia_chat_memory_v2"
+    private const val memoryAlias = "joyride_nvidia_preferences_memory_v1"
+    private const val historyV2 = "chat_history_v2"
+    private const val legacyHistory = "chat_history"
+    private const val memoryRecord = "local_memory_preferences_v1"
+    // Opaque local gate only, never credential content. Changing/removing a key
+    // revokes the gate atomically even when the preference Keystore is locked.
+    private const val memoryConsent = "local_memory_consent_v1"
     private const val maxPrompt = 8000
     private val lock = Any()
     private val active = AtomicReference<Request?>()
@@ -93,11 +102,11 @@ internal object NvidiaCore {
 
     private fun keyStore() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     /** Reads MUST NOT create a replacement alias for an unreadable existing ciphertext. */
-    private fun existingKey(): SecretKey? = keyStore().getKey(alias, null) as? SecretKey
-    private fun keyForWrite(): SecretKey {
-        existingKey()?.let { return it }
+    private fun existingKey(name: String = alias): SecretKey? = keyStore().getKey(name, null) as? SecretKey
+    private fun keyForWrite(name: String = alias): SecretKey {
+        existingKey(name)?.let { return it }
         return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
-            init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            init(KeyGenParameterSpec.Builder(name, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
             generateKey()
         }
@@ -131,16 +140,132 @@ internal object NvidiaCore {
         // The encrypted preference is left intact, including on transient Keystore failures.
         Credential(KeyState.UNREADABLE)
     }
-    private fun save(c: Context, value: String, name: String) {
-        val key = existingKey() ?: error("Encrypted key storage unavailable.")
-        val encoded = encrypt(value, key)
-        check(prefs(c).edit().putString(name, encoded).commit())
-    }
-    private fun load(c: Context, name: String): String? = runCatching {
+    private fun load(c: Context, name: String, encryptionAlias: String = alias): String? = runCatching {
         val encoded = prefs(c).getString(name, null) ?: return null
-        val key = existingKey() ?: return null
+        val key = existingKey(encryptionAlias) ?: return null
         decrypt(encoded, key)
     }.getOrNull()
+
+    enum class MemoryLanguage { AUTO, HINDI, ENGLISH, HINGLISH }
+    enum class MemoryDetail { ADAPTIVE, CONCISE, DETAILED }
+    data class MemoryPreferences(
+        val rememberChat: Boolean = false,
+        val usePreferences: Boolean = false,
+        val language: MemoryLanguage = MemoryLanguage.AUTO,
+        val detail: MemoryDetail = MemoryDetail.ADAPTIVE,
+    )
+    class MemoryIssue internal constructor(message: String) : IllegalStateException(message)
+    data class MemoryEraseResult(val legacyRemoved: Boolean, val text: String)
+    private data class StoredMemory(val preferences: MemoryPreferences, val account: String?, val consent: String? = null)
+
+    private fun storedMemory(c: Context): StoredMemory {
+        val raw = load(c, memoryRecord, memoryAlias)
+            ?: return StoredMemory(MemoryPreferences(), null)
+        return runCatching {
+            val record = JSONObject(raw)
+            StoredMemory(MemoryPreferences(
+                rememberChat = record.optBoolean("remember_chat", false),
+                usePreferences = record.optBoolean("use_preferences", false),
+                language = MemoryLanguage.entries.firstOrNull { it.name == record.optString("language") } ?: MemoryLanguage.AUTO,
+                detail = MemoryDetail.entries.firstOrNull { it.name == record.optString("detail") } ?: MemoryDetail.ADAPTIVE,
+            ), (record.opt("account") as? String)?.takeIf { it.isNotBlank() },
+                (record.opt("consent") as? String)?.takeIf { it.isNotBlank() })
+        }.getOrElse { StoredMemory(MemoryPreferences(), null) }
+    }
+    /** Opt-in is tied to the saved NVIDIA account. New/removed/unreadable keys
+     * do not inherit permission to transmit old local preferences or chats. */
+    fun memoryPreferences(c: Context): MemoryPreferences = synchronized(lock) {
+        val saved = storedMemory(c)
+        if (!saved.preferences.rememberChat && !saved.preferences.usePreferences) return@synchronized saved.preferences
+        val account = readCredential(c).token?.let(::digestOfToken)
+        val consent = runCatching { prefs(c).getString(memoryConsent, null) }.getOrNull()
+        if (account == null || saved.account != account || consent == null || saved.consent != consent)
+            saved.preferences.copy(rememberChat = false, usePreferences = false)
+        else saved.preferences
+    }
+    /** Explicit user edit only. Fixed choices, no free-text secret extraction, no network. */
+    fun saveMemoryPreferences(c: Context, preferences: MemoryPreferences) { synchronized(lock) {
+        invalidateLocked()
+        val account = readCredential(c).token?.let(::digestOfToken)
+        if ((preferences.rememberChat || preferences.usePreferences) && account == null)
+            throw MemoryIssue("Unlock or save the NVIDIA key before choosing to use local context.")
+        try {
+            val consent = if (preferences.rememberChat || preferences.usePreferences) UUID.randomUUID().toString() else null
+            val value = JSONObject().put("remember_chat", preferences.rememberChat)
+                .put("use_preferences", preferences.usePreferences).put("language", preferences.language.name)
+                .put("detail", preferences.detail.name).put("account", account ?: JSONObject.NULL)
+                .put("consent", consent ?: JSONObject.NULL).toString()
+            val key = keyForWrite(memoryAlias)
+            val encoded = encrypt(value, key)
+            check(decrypt(encoded, key) == value)
+            val edit = prefs(c).edit().putString(memoryRecord, encoded)
+            if (consent == null) edit.remove(memoryConsent) else edit.putString(memoryConsent, consent)
+            check(edit.commit())
+            check(load(c, memoryRecord, memoryAlias) == value)
+            check(prefs(c).getString(memoryConsent, null) == consent)
+            check(memoryPreferences(c) == preferences)
+        } catch (_: Exception) {
+            throw MemoryIssue("Android could not confirm saved encrypted preferences. Reopen memory settings and verify the choices before sending.")
+        }
+    } }
+    internal fun preferenceHint(preferences: MemoryPreferences): String {
+        if (!preferences.usePreferences) return ""
+        val language = when (preferences.language) {
+            MemoryLanguage.AUTO -> ""
+            MemoryLanguage.HINDI -> "Prefer replies in Hindi. "
+            MemoryLanguage.ENGLISH -> "Prefer replies in English. "
+            MemoryLanguage.HINGLISH -> "Prefer replies in conversational Hinglish. "
+        }
+        val detail = when (preferences.detail) {
+            MemoryDetail.ADAPTIVE -> ""
+            MemoryDetail.CONCISE -> "Keep replies concise unless the current user asks for detail."
+            MemoryDetail.DETAILED -> "Prefer clear detailed explanations when appropriate."
+        }
+        return (language + detail).trim()
+    }
+
+    private fun eraseDedicatedAlias(name: String) {
+        check(name == historyAlias || name == memoryAlias)
+        val store = keyStore()
+        if (store.containsAlias(name)) store.deleteEntry(name)
+        check(!store.containsAlias(name))
+    }
+    /** No deletion of the account credential alias. Legacy history used that
+     * alias, so its removal is logical app-storage deletion, not forensic erasure. */
+    fun clearMemory(c: Context): MemoryEraseResult = synchronized(lock) {
+        invalidateLocked()
+        val legacy = prefs(c).contains(legacyHistory)
+        try {
+            check(prefs(c).edit().remove(legacyHistory).remove(historyV2).remove(memoryRecord).remove(memoryConsent).commit())
+            check(!prefs(c).contains(legacyHistory) && !prefs(c).contains(historyV2) &&
+                !prefs(c).contains(memoryRecord) && !prefs(c).contains(memoryConsent))
+        } catch (_: Exception) {
+            throw MemoryIssue("Android could not verify local memory removal. Retry Clear memory. Your API key was not changed.")
+        }
+        try {
+            eraseDedicatedAlias(historyAlias)
+            eraseDedicatedAlias(memoryAlias)
+        } catch (_: Exception) {
+            throw MemoryIssue("Local memory records were removed, but Android could not confirm removal of every dedicated encryption key. Retry Clear memory. Your API key was not changed.")
+        }
+        MemoryEraseResult(legacy, "Local chat memory and saved preferences cleared. Dedicated memory encryption keys removed; NVIDIA API key retained. Older records were removed from app storage; physical device copies and previously sent provider data cannot be guaranteed erased.")
+    }
+    internal fun saveRememberedHistory(c: Context, history: JSONArray) = synchronized(lock) {
+        check(memoryPreferences(c).rememberChat) { "Remember chat is not enabled for this account." }
+        // Explicit rememberChat opt-in enables migration of eligible old chat
+        // records only on a completed new reply; old ciphertext stays until commit succeeds.
+        val value = recallableHistory(history).toString()
+        val key = keyForWrite(historyAlias)
+        val encoded = encrypt(value, key)
+        check(decrypt(encoded, key) == value)
+        check(prefs(c).edit().putString(historyV2, encoded).commit())
+        check(load(c, historyV2, historyAlias) == value)
+        // Remove legacy only after new ciphertext has been durably written and verified.
+        // A failed legacy cleanup must not falsely say the new verified history was not saved;
+        // Clear Memory always removes both records and reports the legacy erasure limitation.
+        runCatching { prefs(c).edit().remove(legacyHistory).commit() }
+        Unit
+    }
     fun keyState(c: Context): KeyState = synchronized(lock) { readCredential(c).state }
     fun hasKey(c: Context): Boolean = keyState(c) == KeyState.READY
 
@@ -175,11 +300,12 @@ internal object NvidiaCore {
         }
         val committed = runCatching {
             val edit = prefs(c).edit().putString("key", encoded)
-            if (old.token != token) edit.remove("chat_history")
+            if (old.token != token) edit.remove(legacyHistory).remove(historyV2).remove(memoryConsent)
             edit.commit()
         }.getOrDefault(false)
         if (!committed) throw SaveIssue("Android could not confirm a durable encrypted write. Retry saving securely.")
         cached = null; previous = null
+        if (old.token != token) runCatching { eraseDedicatedAlias(historyAlias) }
         // Verify the actual stored bytes via the read-only Keystore path before reporting Save.
         val stored = readCredential(c)
         if (stored.state != KeyState.READY || stored.token != token)
@@ -190,9 +316,15 @@ internal object NvidiaCore {
     } }
     fun clearKey(c: Context) { synchronized(lock) {
         invalidateLocked()
-        check(prefs(c).edit().remove("key").remove("chat_history").commit())
+        val removed = runCatching {
+            check(prefs(c).edit().remove("key").remove(legacyHistory).remove(historyV2).remove(memoryConsent).commit())
+            check(!prefs(c).contains("key") && !prefs(c).contains(legacyHistory) &&
+                !prefs(c).contains(historyV2) && !prefs(c).contains(memoryConsent))
+        }.isSuccess
+        if (!removed) throw SaveIssue("Android could not confirm local key removal and memory opt-out. Retry Remove before saving a new key.")
         // Explicit removal is the ONLY path that may delete a stale/inaccessible alias.
         runCatching { keyStore().deleteEntry(alias) }
+        runCatching { eraseDedicatedAlias(historyAlias) }
         cached = null; previous = null
     } }
     internal fun sanitizedHistory(raw: JSONArray): JSONArray {
@@ -214,11 +346,43 @@ internal object NvidiaCore {
         }
     }
     fun history(c: Context): JSONArray = synchronized(lock) {
-        sanitizedHistory(runCatching { JSONArray(load(c, "chat_history") ?: "[]") }.getOrElse { JSONArray() })
+        val raw = if (prefs(c).contains(historyV2)) load(c, historyV2, historyAlias)
+            else load(c, legacyHistory)
+        sanitizedHistory(runCatching { JSONArray(raw ?: "[]") }.getOrElse { JSONArray() })
     }
     fun clearHistory(c: Context) { synchronized(lock) {
-        cancel(); check(prefs(c).edit().remove("chat_history").commit())
+        invalidateLocked()
+        try {
+            check(prefs(c).edit().remove(legacyHistory).remove(historyV2).commit())
+            check(!prefs(c).contains(legacyHistory) && !prefs(c).contains(historyV2))
+            eraseDedicatedAlias(historyAlias)
+        } catch (_: Exception) {
+            throw MemoryIssue("Android could not confirm local chat-history removal or its dedicated encryption key removal. Retry Clear history. Previously sent provider data and physical copies cannot be guaranteed erased.")
+        }
     } }
+
+    // Conservative filter for obvious credential-like text. Do not infer user traits
+    // or extract/store secrets as explicit preferences. Not a guarantee of redaction.
+    private val sensitiveMemory = Regex(
+        """(?i)(nvapi-[a-z0-9_-]{8,}|sk-[a-z0-9_-]{15,}|bearer\s+[a-z0-9._-]{10,}|-----begin [a-z ]*private key|(?:\b(?:password|passwd|api[ _-]?key|otp|pin|secret|token)\b|पासवर्ड|ओटीपी)\s*(?:[:=]|\bis\b|है)\s*\S+|\b(?:my|our|your|this)\s+(?:password|passwd|api[ _-]?key|secret|token)\s+\S+|(?:otp|one[- ]time password|ओटीपी)\s*(?:is|है|:|=)?\s*\d{4,8}\b|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}|(?<![0-9])(?:[0-9][ -]?){12,18}[0-9](?![0-9]))""")
+    internal fun isSensitiveMemory(text: String): Boolean = sensitiveMemory.containsMatchIn(text)
+    internal fun recallableHistory(raw: JSONArray): JSONArray {
+        val clean = sanitizedHistory(raw)
+        val safe = JSONArray()
+        var user: JSONObject? = null
+        for (i in 0 until clean.length()) {
+            val message = clean.getJSONObject(i)
+            val role = message.getString("role")
+            val text = message.getString("content")
+            if (role == "user") {
+                user = message.takeUnless { isSensitiveMemory(text) }
+            } else {
+                if (user != null && !isSensitiveMemory(text)) safe.put(user).put(message)
+                user = null
+            }
+        }
+        return safe
+    }
     private data class Http(val code: Int, val body: JSONObject? = null, val streamText: String? = null)
     private fun http(request: Request, token: String, path: String, payload: JSONObject? = null,
                      onPartial: ((String) -> Unit)? = null): Http {
@@ -270,7 +434,7 @@ internal object NvidiaCore {
     }
     private fun fail(text: String) = Result(false, text)
     private fun run(c: Context, messages: JSONArray, reservation: Reservation,
-                    onSuccess: ((String) -> Unit)? = null, concise: Boolean = false,
+                    onSuccess: ((String) -> Boolean)? = null, concise: Boolean = false,
                     onPartial: ((String) -> Unit)? = null, vision: VisionApproval? = null): Result {
         val image = vision != null
         val started = consumeReservation(reservation) {
@@ -340,13 +504,13 @@ internal object NvidiaCore {
                 if (answer.code in 200..299) {
                     val text = answer.streamText ?: answer.body?.let(NvidiaRouter::output)
                     if (text.isNullOrBlank()) { if (image || emitted) break else continue }
-                    synchronized(lock) {
+                    val remembered = synchronized(lock) {
                         if (active.get() !== request || request.cancelled.get()) return fail("Request stopped.")
                         if (request.timedOut.get() || request.remaining() == 0L) return fail("NVIDIA response timed out.")
                         if (!image) previous = candidate.id
-                        onSuccess?.invoke(text)
+                        onSuccess?.invoke(text) == true
                     }
-                    return Result(true, text, candidate.id)
+                    return Result(true, text, candidate.id, remembered)
                 }
                 when (NvidiaRouter.failure(answer.code)) {
                     NvidiaRouter.Failure.AUTH -> return fail("NVIDIA rejected this API key. Check your key.")
@@ -374,16 +538,24 @@ internal object NvidiaCore {
              onPartial: ((String) -> Unit)? = null): Result {
         val text = prompt.trim()
         if (text.length !in 1..maxPrompt) return fail("Enter a message up to 8000 characters.")
-        val snapshot = whileReserved(reservation) { if (remember) history(c) else JSONArray() }
-            ?: return fail("Request stopped.")
+        val context = whileReserved(reservation) {
+            val preferences = memoryPreferences(c)
+            val useHistory = remember && preferences.rememberChat
+            Triple(preferences, useHistory, if (useHistory) recallableHistory(history(c)) else JSONArray())
+        } ?: return fail("Request stopped.")
+        val (preferences, rememberEnabled, snapshot) = context
+        val base = "You are Joyride's NVIDIA chat assistant. Chat cannot operate the phone. Never claim an action was performed. Phone commands require separate explicit user confirmation."
+        val hint = preferenceHint(preferences)
         val messages = JSONArray().put(JSONObject().put("role", "system").put("content",
-            "You are Joyride's NVIDIA chat assistant. Chat cannot operate the phone. Never claim an action was performed. Phone commands require separate explicit user confirmation."))
+            if (hint.isBlank()) base else base + " User opted in to these response preferences: " + hint))
         for (i in 0 until snapshot.length()) messages.put(snapshot.getJSONObject(i))
         messages.put(JSONObject().put("role", "user").put("content", text))
-        val commit: ((String) -> Unit)? = if (remember) { answer ->
-            val next = sanitizedHistory(snapshot.put(JSONObject().put("role", "user").put("content", text))
-                .put(JSONObject().put("role", "assistant").put("content", answer)))
-            runCatching { save(c, next.toString(), "chat_history") }
+        val commit: ((String) -> Boolean)? = if (rememberEnabled && !isSensitiveMemory(text)) { answer ->
+            if (isSensitiveMemory(answer)) false else {
+                val next = recallableHistory(snapshot.put(JSONObject().put("role", "user").put("content", text))
+                    .put(JSONObject().put("role", "assistant").put("content", answer)))
+                runCatching { saveRememberedHistory(c, next) }.isSuccess
+            }
         } else null
         return run(c, messages, reservation, commit, concise = text.length <= 240, onPartial = onPartial)
     }

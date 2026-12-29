@@ -15,6 +15,8 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
+import android.widget.Switch
+import android.widget.Spinner
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.*
@@ -96,6 +98,62 @@ class NvidiaNativeUiTest {
                     assertTrue(settings.hasText("clears remembered chat"))
                     assertTrue(settings.hasText("five seconds"))
                     assertTrue(settings.hasText("A tap does nothing"))
+                    assertTrue(settings.hasText("Both options are off by default"))
+                    assertTrue(settings.hasText("Clear local memory does not remove your API key"))
+                    val remember = settings.views().filterIsInstance<Switch>()
+                        .single { it.text == "Remember chat history" }
+                    val preferences = settings.views().filterIsInstance<Switch>()
+                        .single { it.text == "Use response preferences" }
+                    assertFalse(remember.isChecked)
+                    assertFalse(preferences.isChecked)
+                    assertFalse(settings.button("Save memory settings").isEnabled)
+                    assertEquals(NvidiaCore.MemoryPreferences(), NvidiaCore.memoryPreferences(activity))
+                    // Draft changes are not written or transmitted until explicit Save.
+                    remember.isChecked = true
+                    assertFalse(NvidiaCore.memoryPreferences(activity).rememberChat)
+                    remember.isChecked = false
+                    preferences.isChecked = true
+                    assertTrue(settings.button("Save memory settings").isEnabled)
+                    assertFalse(NvidiaCore.memoryPreferences(activity).usePreferences)
+                    val language = settings.views().filterIsInstance<Spinner>()
+                        .single { it.contentDescription == "Reply language" }
+                    val detail = settings.views().filterIsInstance<Spinner>()
+                        .single { it.contentDescription == "Reply detail" }
+                    language.setSelection(NvidiaCore.MemoryLanguage.HINDI.ordinal)
+                    detail.setSelection(NvidiaCore.MemoryDetail.CONCISE.ordinal)
+                }
+                // Native Spinner selection can be applied during the next layout.
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                scenario.onActivity { activity ->
+                    assertEquals(NvidiaCore.MemoryLanguage.HINDI.ordinal,
+                        settings.views().filterIsInstance<Spinner>().single { it.contentDescription == "Reply language" }.selectedItemPosition)
+                    assertEquals(NvidiaCore.MemoryDetail.CONCISE.ordinal,
+                        settings.views().filterIsInstance<Spinner>().single { it.contentDescription == "Reply detail" }.selectedItemPosition)
+                    settings.button("Save memory settings").performClick()
+                    assertEquals(NvidiaCore.MemoryPreferences(
+                        rememberChat = false, usePreferences = true,
+                        language = NvidiaCore.MemoryLanguage.HINDI, detail = NvidiaCore.MemoryDetail.CONCISE
+                    ), NvidiaCore.memoryPreferences(activity))
+                    assertFalse(settings.button("Save memory settings").isEnabled)
+                    assertTrue(settings.button("Clear memory").isEnabled)
+                    settings.views().filterIsInstance<Switch>().single { it.text == "Remember chat history" }.isChecked = true
+                    settings.button("Save memory settings").performClick()
+                    // Confirmation required before any previous saved chats become eligible.
+                    assertFalse(NvidiaCore.memoryPreferences(activity).rememberChat)
+                }
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                scenario.onActivity {
+                    val confirm = WindowInspector.getGlobalWindowViews().flatMap { it.all() }
+                        .filterIsInstance<Button>().single { it.isShown && it.id == android.R.id.button1 && it.text == "Enable memory" }
+                    assertTrue(confirm.performClick())
+                }
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                scenario.onActivity { activity ->
+                    assertTrue(NvidiaCore.memoryPreferences(activity).rememberChat)
+                    settings.views().filterIsInstance<Switch>().single { it.text == "Remember chat history" }.isChecked = false
+                    settings.button("Save memory settings").performClick()
+                    assertFalse(NvidiaCore.memoryPreferences(activity).rememberChat)
+                    assertTrue(NvidiaCore.memoryPreferences(activity).usePreferences)
                     settings.dismiss()
                 }
                 // Reproduce Stop before the asynchronous worker begins, using
@@ -116,6 +174,8 @@ class NvidiaNativeUiTest {
                     assertTrue(chat.button("Chat").isSelected)
                     assertTrue(chat.button("Mic").isEnabled)
                     assertTrue(chat.hasText("Tap Mic once"))
+                    assertTrue(chat.hasText("Memory off"))
+                    assertTrue(chat.hasText("Hindi (हिन्दी) · Concise"))
                     assertTrue(chat.hasText("Audio and screen are not sent"))
                     assertTrue(chat.button("Screenshot").isEnabled)
                     assertFalse(chat.views().any { it.contentDescription == "Stop voice conversation" && it.isShown })
@@ -143,9 +203,34 @@ class NvidiaNativeUiTest {
                     assertEquals(micPermission, context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO))
                     assertNull(inc.`fun`.joyride.skydive.SkydiveForeground.active)
                 }
+                scenario.onActivity { activity ->
+                    settings = requireNotNull(NvidiaChatUi.settings(activity))
+                    settings.button("Clear memory").performClick()
+                    assertTrue(NvidiaCore.memoryPreferences(activity).usePreferences)
+                }
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                scenario.onActivity {
+                    val nodes = WindowInspector.getGlobalWindowViews().flatMap { it.all() }
+                    assertTrue(nodes.filterIsInstance<TextView>().any {
+                        it.isShown && it.text.toString().contains("does not delete messages already sent to NVIDIA")
+                    })
+                    val confirm = nodes.filterIsInstance<Button>().single {
+                        it.isShown && it.id == android.R.id.button1 && it.text == "Clear memory"
+                    }
+                    assertTrue(confirm.performClick())
+                }
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                scenario.onActivity { activity ->
+                    assertEquals(NvidiaCore.MemoryPreferences(), NvidiaCore.memoryPreferences(activity))
+                    assertEquals(0, NvidiaCore.history(activity).length())
+                    assertTrue(NvidiaCore.hasKey(activity)) // local memory erase preserves the credential
+                    assertFalse(settings.button("Save memory settings").isEnabled)
+                    settings.dismiss()
+                }
             }
         } finally {
             NvidiaFloatingShortcut.setEnabled(context, false)
+            NvidiaCore.clearMemory(context)
             NvidiaCore.clearKey(context)
             val editor = setup.edit()
             for (name in listOf("welcomed", "finished", "widget_offer")) {
@@ -222,6 +307,7 @@ class NvidiaNativeUiTest {
                 }
             }
         } finally {
+            NvidiaCore.clearMemory(context)
             NvidiaCore.clearKey(context)
             NvidiaFloatingShortcut.setEnabled(context, false)
             val editor = setup.edit()
