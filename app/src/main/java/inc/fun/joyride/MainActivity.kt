@@ -46,7 +46,7 @@ class MainActivity : ComponentActivity() {
     private val setup by lazy { getSharedPreferences("setup", MODE_PRIVATE) }
     // An explicit local provider choice. Presence of a key alone never authorizes a
     // mode switch, login, microphone start or a remote-control session.
-    private val nvidiaMode get() = setup.getString("provider", "chatgpt") == "nvidia"
+    private val nvidiaMode get() = NvidiaCore.isNvidiaSelected(this)
     private val live get() = SkydiveForeground.active != null
     private val connected get() = SkydiveWindows.instance != null
     private val controls by lazy { ComponentName(this, SkydiveWindows::class.java) }
@@ -272,11 +272,14 @@ class MainActivity : ComponentActivity() {
         }
         if (page != Page.HOME) return show(Page.HOME)
         val view = current as? HomeView ?: return
-        val status = if (NvidiaCore.hasKey(this)) {
-            if (controlsEnabled) "NVIDIA NIM · Key saved. Confirm phone actions in Ask AI."
-            else "NVIDIA NIM · Key saved. Phone controls are off."
-        } else "NVIDIA NIM · Add your API key to start."
+        val status = when (NvidiaCore.keyState(this)) {
+            NvidiaCore.KeyState.READY -> if (controlsEnabled) "NVIDIA NIM · Key saved. Confirm phone actions in Ask AI."
+                else "NVIDIA NIM · Key saved. Phone controls are off."
+            NvidiaCore.KeyState.UNREADABLE -> "NVIDIA NIM · Saved key cannot be unlocked. Retry key access."
+            NvidiaCore.KeyState.MISSING -> "NVIDIA NIM · Add your API key to start."
+        }
         view.show(false, false, status, null)
+        SkydiveWindows.instance?.let(NvidiaFloatingShortcut::update)
     }
 
     private fun resetPendingProviderState() {
@@ -296,13 +299,16 @@ class MainActivity : ComponentActivity() {
     private fun chooseNvidiaProvider() {
         if (live || pendingStart || signing || finishingLogin || isFinishing || isDestroyed) return
         val useNvidia = {
-            if (!live && !pendingStart && !signing && !finishingLogin && !isFinishing && !isDestroyed && NvidiaCore.hasKey(this)) {
+            if (!live && !pendingStart && !signing && !finishingLogin && !isFinishing && !isDestroyed && NvidiaCore.keyState(this) != NvidiaCore.KeyState.MISSING) {
                 resetPendingProviderState()
-                setup.edit().putString("provider", "nvidia").putBoolean("welcomed", true).apply()
-                show(Page.HOME, rebuild = true)
+                if (!NvidiaCore.selectProvider(this, true)) {
+                    Toast.makeText(this, "Could not persist the provider selection.", Toast.LENGTH_LONG).show()
+                } else {
+                    show(Page.HOME, rebuild = true)
+                }
             }
         }
-        if (NvidiaCore.hasKey(this)) useNvidia()
+        if (NvidiaCore.keyState(this) != NvidiaCore.KeyState.MISSING) useNvidia()
         else NvidiaChatUi.settings(this, onConnected = useNvidia) { refresh() }
     }
 
@@ -310,7 +316,11 @@ class MainActivity : ComponentActivity() {
         if (live || pendingStart || signing || finishingLogin || isFinishing || isDestroyed) return
         NvidiaChatUi.close(this)
         resetPendingProviderState()
-        setup.edit().putString("provider", "chatgpt").apply()
+        if (!NvidiaCore.selectProvider(this, false)) {
+            Toast.makeText(this, "Could not persist the provider selection.", Toast.LENGTH_LONG).show()
+            return
+        }
+        SkydiveWindows.instance?.let(NvidiaFloatingShortcut::remove)
         show(when {
             !login.signedIn -> Page.SIGN_IN
             !setup.getBoolean("finished", false) -> Page.ACCESS
@@ -605,6 +615,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onRequestPermissionsResult(code: Int, names: Array<String>, grants: IntArray) {
         super.onRequestPermissionsResult(code, names, grants)
+        if (NvidiaChatUi.onMicPermissionResult(this, code, grants)) return
         if (code != MICROPHONE || !pendingStart || nvidiaMode) return
         if (grants.firstOrNull() == PackageManager.PERMISSION_GRANTED) share()
         else {

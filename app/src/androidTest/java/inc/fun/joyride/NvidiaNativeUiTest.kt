@@ -59,6 +59,8 @@ class NvidiaNativeUiTest {
     @Test fun secureDirectSaveMaskedSettingsChatAndPhoneModes() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val micPermission = context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+        val setup = context.getSharedPreferences("setup", Context.MODE_PRIVATE)
+        val originalSetup = setup.all
         // Never erase an existing account or history on a developer's physical device.
         // Inspect raw preference presence too: inaccessible/decryption-failed
         // real data must not be mistaken for an empty account.
@@ -92,6 +94,8 @@ class NvidiaNativeUiTest {
                     assertTrue(settings.hasText("Key saved securely"))
                     assertTrue(settings.views().filterIsInstance<EditText>().single().text.isEmpty())
                     assertTrue(settings.hasText("clears remembered chat"))
+                    assertTrue(settings.hasText("five seconds"))
+                    assertTrue(settings.hasText("A tap does nothing"))
                     settings.dismiss()
                 }
                 // Reproduce Stop before the asynchronous worker begins, using
@@ -111,6 +115,10 @@ class NvidiaNativeUiTest {
                     assertTrue(chat.hasText("NVIDIA text chat"))
                     assertTrue(chat.button("Chat").isSelected)
                     assertTrue(chat.button("Mic").isEnabled)
+                    assertTrue(chat.hasText("Tap Mic once"))
+                    assertTrue(chat.hasText("Audio and screen are not sent"))
+                    assertTrue(chat.button("Screenshot").isEnabled)
+                    assertFalse(chat.views().any { it.contentDescription == "Stop voice conversation" && it.isShown })
                     assertFalse(chat.button("Read aloud").isEnabled)
                     assertTrue(chat.button("Send").isEnabled)
                     assertFalse(NvidiaFloatingShortcut.enabled(activity))
@@ -139,6 +147,13 @@ class NvidiaNativeUiTest {
         } finally {
             NvidiaFloatingShortcut.setEnabled(context, false)
             NvidiaCore.clearKey(context)
+            val editor = setup.edit()
+            for (name in listOf("welcomed", "finished", "widget_offer")) {
+                editor.remove(name); (originalSetup[name] as? Boolean)?.let { editor.putBoolean(name, it) }
+            }
+            editor.remove("provider")
+            (originalSetup["provider"] as? String)?.let { editor.putString("provider", it) }
+            editor.commit()
         }
     }
     @Test fun explicitNvidiaChoiceEntersOriginalHomeAndPersistsWithoutChatGPTLogin() {

@@ -2,6 +2,7 @@
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
@@ -23,6 +24,14 @@
             </intent-filter>
         </activity>
         <activity android:name=".NvidiaOverlayActivity" android:exported="false" android:excludeFromRecents="true" android:theme="@style/NvidiaOverlayDialog" android:launchMode="singleTop"/>
+        <activity android:name=".LocalScreenshotActivity" android:exported="false" android:excludeFromRecents="true"/>
+        <service android:name=".LocalScreenshotService" android:exported="false"
+            android:foregroundServiceType="mediaProjection"/>
+        <provider android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.localScreenshotFiles" android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/local_screenshot_paths"/>
+        </provider>
         <activity-alias android:name="${applicationId}.WidgetStart"
             android:targetActivity=".MainActivity" android:exported="false"/>
         <receiver android:name=".StartWidget" android:exported="false" android:label="@string/widget_name">

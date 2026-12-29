@@ -44,4 +44,20 @@ class NvidiaReservationRuntimeTest {
             assertEquals("Request stopped.", NvidiaCore.propose(sandbox, "open YouTube", reservation = first).text)
         } finally { NvidiaCore.cancel() }
     }
+
+    @Test fun imageWithoutExplicitConsentOrAfterStopCannotReadAccountStorage() {
+        val original = InstrumentationRegistry.getInstrumentation().targetContext
+        assumeFalse(NvidiaCore.hasKey(original))
+        val sandbox = object : ContextWrapper(original) {
+            override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences =
+                throw AssertionError("Unapproved image attempted account storage access.")
+        }
+        val approval = NvidiaCore.VisionApproval("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "synthetic",
+            "synthetic", System.nanoTime() + 60_000_000_000L)
+        val first = NvidiaCore.reserveRequest()
+        assertFalse(NvidiaCore.analyzeImage(sandbox, "synthetic", byteArrayOf(), first, approval, false).ok)
+        val stopped = NvidiaCore.reserveRequest()
+        NvidiaCore.cancelImage(stopped)
+        assertFalse(NvidiaCore.analyzeImage(sandbox, "synthetic", byteArrayOf(), stopped, approval, true).ok)
+    }
 }

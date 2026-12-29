@@ -6,6 +6,8 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.Application
 import android.app.Dialog
+import android.app.KeyguardManager
+import android.os.PowerManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -59,6 +61,12 @@ internal object NvidiaChatUi {
     private const val micPermission = 8112
     private val dialogs = WeakHashMap<Activity, Dialog>()
     private val confirmations = WeakHashMap<Dialog, AlertDialog>()
+    private val micCallbacks = WeakHashMap<Activity, (Boolean) -> Unit>()
+    fun onMicPermissionResult(a: Activity, code: Int, grants: IntArray): Boolean {
+        if (code != micPermission) return false
+        micCallbacks.remove(a)?.invoke(grants.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+        return true
+    }
     private val requestInFlight = AtomicBoolean(false)
     private val main = Handler(Looper.getMainLooper())
 
@@ -114,6 +122,7 @@ internal object NvidiaChatUi {
     fun isOpen(a: Activity) = dialogs[a]?.isShowing == true
     private fun dismissConfirmation(parent: Dialog) { confirmations.remove(parent)?.dismiss() }
     fun close(a: Activity) {
+        micCallbacks.remove(a)
         dialogs.remove(a)?.let { parent -> dismissConfirmation(parent); parent.dismiss() }
     }
 
@@ -259,22 +268,41 @@ internal object NvidiaChatUi {
         lateinit var floating: Switch
         lateinit var clear: Button
         lateinit var cancel: Button
+        lateinit var retry: Button
+        fun refreshKeyState() {
+            val state = NvidiaCore.keyState(a)
+            badge.text = when (state) {
+                NvidiaCore.KeyState.READY -> "Key saved securely · checked when you send"
+                NvidiaCore.KeyState.MISSING -> "No key saved"
+                NvidiaCore.KeyState.UNREADABLE -> "Saved key cannot be unlocked/read. Unlock this device and retry. Replace or remove it only if needed."
+            }
+            clear.visibility = if (state != NvidiaCore.KeyState.MISSING) View.VISIBLE else View.GONE
+            retry.visibility = if (state == NvidiaCore.KeyState.UNREADABLE) View.VISIBLE else View.GONE
+            floating.visibility = if (state == NvidiaCore.KeyState.READY) View.VISIBLE else View.GONE
+            cancel.text = if (state == NvidiaCore.KeyState.READY &&
+                (onConnected != null || !NvidiaCore.isNvidiaSelected(a))) "Use saved key" else "Close"
+        }
         clear = a.button("Remove saved key") {
             a.confirm(dialog, "Remove NVIDIA key?", "This removes the saved key and the encrypted local chat history from this device. You can add another key later.", "Remove") {
                 try {
                     NvidiaCore.clearKey(a)
                     NvidiaFloatingShortcut.setEnabled(a, false)
                     input.text.clear()
-                    badge.text = "No key saved"
                     floating.isChecked = false
-                    floating.visibility = View.GONE
-                    clear.visibility = View.GONE
-                    cancel.text = "Cancel"
+                    refreshKeyState()
                     Toast.makeText(a, "Saved key removed", Toast.LENGTH_SHORT).show()
                 } catch (_: Exception) { badge.text = "Could not remove the key. Try again." }
             }
         }
         content.addView(clear, fill, wrap)
+        retry = a.button("Retry saved key") {
+            refreshKeyState()
+            if (NvidiaCore.hasKey(a) && onConnected != null) {
+                accepted = true; dialog.dismiss(); onConnected()
+            }
+        }
+        content.addGap(8)
+        content.addView(retry, fill, wrap)
         content.addGap(16)
         floating = Switch(a).apply {
             text = "Floating Ask AI shortcut"
@@ -294,16 +322,18 @@ internal object NvidiaChatUi {
             }
         }
         content.addView(floating, fill, wrap)
-        content.addView(a.text("Optional small cursor button. Touch and hold to open Ask AI on an allowed screen. It is hidden during ChatGPT screen-sharing sessions and on protected screens.", 13, muted))
-        val saved = NvidiaCore.hasKey(a)
-        badge.text = if (saved) "Key saved securely · checked when you send" else "No key saved"
-        clear.visibility = if (saved) View.VISIBLE else View.GONE
-        floating.visibility = if (saved) View.VISIBLE else View.GONE
+        content.addView(a.text("Use the original Joy cursor in NVIDIA mode. Hold it still for five seconds to open Ask AI. A tap does nothing. It is hidden in ChatGPT mode and on protected screens.", 13, muted))
         body.addGap(12)
         val row = LinearLayout(a).apply { orientation = LinearLayout.HORIZONTAL }
-        cancel = a.button(if (saved && onConnected != null) "Use saved key" else "Cancel") {
-            if (saved && onConnected != null && NvidiaCore.hasKey(a)) {
-                accepted = true; dialog.dismiss(); onConnected()
+        cancel = a.button("Close") {
+            if (cancel.text == "Use saved key" && NvidiaCore.hasKey(a)) {
+                if (!NvidiaCore.selectProvider(a, true)) {
+                    badge.text = "Key is saved. Could not select NVIDIA; try Use saved key again."
+                } else {
+                    accepted = true; dialog.dismiss()
+                    if (onConnected != null) onConnected() else onClosed?.invoke()
+                    SkydiveWindows.instance?.let(NvidiaFloatingShortcut::update)
+                }
             } else dialog.dismiss()
         }
         row.addView(cancel, LinearLayout.LayoutParams(0, wrap, 1f))
@@ -317,13 +347,24 @@ internal object NvidiaChatUi {
                 dialog.dismiss()
                 Toast.makeText(a, "Key saved — not tested yet", Toast.LENGTH_SHORT).show()
                 if (onConnected != null) onConnected() else onClosed?.invoke()
-            } catch (_: Exception) { badge.text = "Could not securely save the key. Check the value and try again." }
+            } catch (issue: NvidiaCore.SaveIssue) {
+                refreshKeyState()
+                // This exception contains only core-owned curated guidance, never a raw provider error/key.
+                badge.text = issue.message ?: "Saved key status changed. Retry before entering a new key."
+            } catch (_: Exception) {
+                refreshKeyState()
+                badge.text = when (NvidiaCore.keyState(a)) {
+                    NvidiaCore.KeyState.UNREADABLE -> "Saved key cannot be read. Unlock your device and retry. If still unavailable, explicitly remove the saved key, then save a new one."
+                    NvidiaCore.KeyState.READY -> "A saved key is readable, but replacement or provider selection was not confirmed. Use the saved key or retry."
+                    NvidiaCore.KeyState.MISSING -> "Could not securely save the key. Check the value and try again."
+                }
+            }
         }
         val save = a.button("Save key", accent = true) {
             val entered = input.text.toString().trim()
             if (entered.isEmpty()) {
                 badge.text = if (NvidiaCore.hasKey(a)) "Paste a replacement key, or use the saved key." else "Enter your API key."
-            } else if (NvidiaCore.hasKey(a)) {
+            } else if (NvidiaCore.keyState(a) != NvidiaCore.KeyState.MISSING) {
                 a.confirm(dialog, "Replace saved key?", "Replacing the key also clears remembered local chat to keep accounts separate.", "Replace") {
                     saveEnteredKey(entered)
                 }
@@ -331,6 +372,7 @@ internal object NvidiaChatUi {
         }
         row.addView(save, LinearLayout.LayoutParams(0, wrap, 1f))
         body.addView(row, fill, wrap)
+        refreshKeyState()
         input.setOnEditorActionListener { _, action, _ ->
             if (action == EditorInfo.IME_ACTION_DONE) { save.performClick(); true } else false
         }
@@ -355,7 +397,11 @@ internal object NvidiaChatUi {
         var keepOpen = false
         var phoneMode = false
         var recording = false
+        val voice = NvidiaVoiceSession()
         var pending = false
+        var voiceRequest = false
+        var permissionDeadline = 0L
+        var permissionGranted = false
         var confirmedPhoneAction = false
         var lastAnswer: String? = null
         var generation = 0L
@@ -384,6 +430,7 @@ internal object NvidiaChatUi {
         lateinit var phoneTab: Button
         lateinit var clearChat: Button
         lateinit var settingsButton: Button
+        lateinit var screenshotButton: Button
         lateinit var voicePill: LinearLayout
         val meter = NvidiaRmsMeter(a)
         val feed = LinearLayout(a).apply {
@@ -402,18 +449,26 @@ internal object NvidiaChatUi {
         }
         fun actualActive() = dialog.isShowing && dialogs[a] === dialog && !a.isDestroyed && !a.isFinishing
         fun activeAndFocused() = actualActive() && dialog.window?.decorView?.hasWindowFocus() == true
+        fun safeAudioForeground() = activeAndFocused() && SkydiveForeground.active == null &&
+            a.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false &&
+            a.getSystemService(PowerManager::class.java)?.isInteractive == true
         fun refreshControls() {
-            mic.text = if (recording) "Listening" else "Mic"
+            val voiceActive = voice.active || recording
+            mic.text = if (voiceActive) "Stop voice" else "Mic"
+            mic.contentDescription = if (voiceActive) "Stop voice conversation" else
+                if (phoneMode) "Dictate a phone command for confirmation" else "Start voice conversation, spoken messages sent to NVIDIA"
             send.text = if (pending) "Stop" else if (phoneMode) "Review" else "Send"
-            send.isEnabled = pending || (!requestInFlight.get() && !recording)
-            mic.isEnabled = !pending && !recording
-            voicePill.visibility = if (recording) View.VISIBLE else View.GONE
-            if (!recording) meter.updateRms(Float.NEGATIVE_INFINITY)
+            send.isEnabled = pending || (!requestInFlight.get() && !voiceActive)
+            mic.isEnabled = voiceActive || (!pending && !requestInFlight.get())
+            input.isEnabled = !voiceActive && !pending
+            voicePill.visibility = if (voiceActive) View.VISIBLE else View.GONE
+            if (!recording && voice.phase != NvidiaVoiceSession.Phase.LISTENING) meter.updateRms(Float.NEGATIVE_INFINITY)
             chatTab.isEnabled = !pending
             phoneTab.isEnabled = !pending
-            clearChat.isEnabled = !pending && !phoneMode
-            settingsButton.isEnabled = !pending
-            listen.isEnabled = !pending && !recording && !phoneMode && !lastAnswer.isNullOrBlank()
+            clearChat.isEnabled = !pending && !phoneMode && !voiceActive
+            settingsButton.isEnabled = !pending && !voiceActive
+            screenshotButton.isEnabled = !pending
+            listen.isEnabled = !pending && !voiceActive && !phoneMode && !lastAnswer.isNullOrBlank()
             chatTab.isSelected = !phoneMode
             phoneTab.isSelected = phoneMode
             for ((b, chosen) in listOf(chatTab to !phoneMode, phoneTab to phoneMode)) {
@@ -421,14 +476,15 @@ internal object NvidiaChatUi {
                 b.setTextColor(if (chosen) Color.BLACK else ink)
             }
             if (phoneMode) {
-                summary.text = "Phone commands · one confirmed action at a time. Open an installed app, go Home/Back, scroll, or tap an exact supported navigation label. Sensitive or unsupported actions must be done manually. No screen is sent to NVIDIA in this mode."
+                summary.text = "Phone commands · one confirmed action at a time. Say or type a supported action, then confirm it. Sensitive or unsupported actions must be done manually. No screen is sent to NVIDIA in this mode."
                 input.hint = "e.g. open YouTube"
             } else {
-                summary.text = "NVIDIA text chat · encrypted local history. Your message and recent chat are sent to NVIDIA. Screen and microphone audio are not sent. Mic creates an editable draft on supported devices."
+                summary.text = "NVIDIA text chat · encrypted local history. Tap Mic once to start a voice conversation: recognized text and recent chat are sent to NVIDIA, replies read by installed offline voice. Audio and screen are not sent. Stop anytime; voice ends on silence, leaving, or after 10 minutes."
                 input.hint = "Message Joy"
             }
         }
-        fun bubble(who: String, text: String, user: Boolean, model: String? = null): View {
+        fun bubble(who: String, text: String, user: Boolean, model: String? = null): TextView {
+            lateinit var contentText: TextView
             val row = LinearLayout(a).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = if (user) Gravity.END else Gravity.START
@@ -444,17 +500,18 @@ internal object NvidiaChatUi {
                     maxLines = 2; ellipsize = TextUtils.TruncateAt.END
                 }, fill, wrap)
                 addGap(5)
-                addView(a.text(text, 16, ink, 400).apply {
+                contentText = a.text(text, 16, ink, 400).apply {
                     setTextIsSelectable(true)
                     maxWidth = width
                     setLineSpacing(a.dp(3).toFloat(), 1f)
                     breakStrategy = android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE
-                }, wrap, wrap)
+                }
+                addView(contentText, wrap, wrap)
             }
             row.addView(message, LinearLayout.LayoutParams(wrap, wrap))
             feed.addView(row, fill, wrap)
             scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
-            return row
+            return contentText
         }
         fun showHistory() {
             feed.removeAllViews()
@@ -512,39 +569,88 @@ internal object NvidiaChatUi {
             if (!pending) return
             generation++
             pending = false
+            voiceRequest = false
             NvidiaCore.cancel()
             status.text = "Request stopped"
             if (phoneMode) showPhoneHints() else showHistory()
             refreshControls()
         }
-        val speech = NvidiaSpeech(a,
+        lateinit var speech: NvidiaSpeech
+        lateinit var submitSpokenChat: (String, Long) -> Unit
+        lateinit var reviewSpokenCommand: (String) -> Unit
+        lateinit var requestScreenshot: () -> Unit
+        lateinit var startVoice: () -> Unit
+        lateinit var sessionExpires: Runnable
+        fun clearPermissionRequest() {
+            permissionDeadline = 0L; permissionGranted = false; micCallbacks.remove(a)
+        }
+        fun stopVoice() {
+            val cancelVoiceRequest = voice.active && voiceRequest && pending
+            voice.stop()
+            recording = false
+            main.removeCallbacks(sessionExpires)
+            speech.stop()
+            meter.updateRms(Float.NEGATIVE_INFINITY)
+            if (cancelVoiceRequest) stopRequest()
+        }
+        sessionExpires = Runnable {
+            if (voice.active && actualActive()) {
+                stopVoice(); status.text = "Voice conversation ended. Tap Mic to start a new session."
+                refreshControls()
+            }
+        }
+        speech = NvidiaSpeech(a,
             onTranscript = { transcript ->
-                a.runOnUiThread {
-                    if (!actualActive()) return@runOnUiThread
-                    recording = false
-                    input.setText(transcript)
-                    input.setSelection(input.length())
-                    status.text = "Voice draft ready. Review before sending."
-                    refreshControls()
-                }
+                if (safeAudioForeground()) {
+                    if ((voice.active || recording) && LocalScreenshotRequest.isExplicit(transcript)) {
+                        requestScreenshot()
+                    } else if (voice.active) {
+                        val token = voice.ticket
+                        val stopWords = setOf("stop voice", "stop listening", "माइक बंद करो", "वॉइस बंद करो")
+                        if (transcript.trim().lowercase() in stopWords) {
+                            stopVoice(); status.text = "Voice conversation stopped"; refreshControls()
+                        } else if (voice.transcript(token)) {
+                            submitSpokenChat(transcript, token)
+                        }
+                    } else if (phoneMode && recording) {
+                        recording = false
+                        input.setText(transcript); input.setSelection(input.length())
+                        status.text = "Voice command ready for review."
+                        refreshControls()
+                        reviewSpokenCommand(transcript)
+                    }
+                } else { stopVoice(); refreshControls() }
             },
             onStatus = { value ->
-                a.runOnUiThread {
-                    if (!actualActive()) return@runOnUiThread
-                    status.text = value
-                    recording = value.contains("starting", true) || value.contains("listening", true) ||
-                        value.contains("recognizing", true)
-                    refreshControls()
-                }
+                if (actualActive()) { status.text = value; refreshControls() }
             },
-            isForeground = { dialog.isShowing && dialog.window?.decorView?.hasWindowFocus() == true },
+            isForeground = ::safeAudioForeground,
             onRms = { rms ->
-                a.runOnUiThread { if (actualActive() && recording) meter.updateRms(rms) }
+                if (actualActive() && (recording || voice.phase == NvidiaVoiceSession.Phase.LISTENING)) meter.updateRms(rms)
+            },
+            onRecognitionFailure = { reason ->
+                stopVoice()
+                if (actualActive()) { status.text = reason; refreshControls() }
             })
-        fun stopVoice() {
-            speech.stop()
-            recording = false
-            meter.updateRms(Float.NEGATIVE_INFINITY)
+        startVoice = start@{
+            clearPermissionRequest()
+            if (!safeAudioForeground() || pending || requestInFlight.get() || voice.active || recording) return@start
+            if (a.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return@start
+            if (phoneMode) recording = true
+            else {
+                voice.start() ?: return@start
+                main.postDelayed(sessionExpires, 10 * 60_000L)
+            }
+            status.text = "Listening on this device…"
+            refreshControls()
+            speech.start()
+        }
+        fun maybeResumeGrantedMic() {
+            if (!permissionGranted) return
+            if (SystemClock.uptimeMillis() > permissionDeadline || !actualActive()) {
+                clearPermissionRequest(); return
+            }
+            if (safeAudioForeground()) startVoice()
         }
         fun confirmCommand(command: NvidiaPhoneTask.Command, proposedBy: String? = null) {
             if (!activeAndFocused()) return
@@ -622,26 +728,45 @@ internal object NvidiaChatUi {
             val command = NvidiaPhoneTask.parse(prompt)
             if (command != null) confirmCommand(command) else proposeCommand(prompt)
         }
-        fun sendMessage() {
-            if (pending) { stopRequest(); return }
-            val prompt = input.text.toString().trim()
-            if (prompt.isEmpty()) { status.text = "Enter a message first."; return }
-            stopVoice()
-            if (phoneMode) { reviewCommand(prompt); return }
+        reviewSpokenCommand = ::reviewCommand
+        fun submitChat(prompt: String, spokenTicket: Long? = null) {
+            if (spokenTicket != null && (!safeAudioForeground() || !voice.active || voice.ticket != spokenTicket ||
+                    voice.phase != NvidiaVoiceSession.Phase.WAITING_REPLY)) {
+                stopVoice(); refreshControls(); return
+            }
             if (!requestInFlight.compareAndSet(false, true)) {
-                status.text = "A request is still finishing. Try again."
+                stopVoice(); status.text = "A request is still finishing. Try again."; refreshControls()
                 return
             }
             val reservation = NvidiaCore.reserveRequest()
             val ticket = ++generation
             pending = true
+            voiceRequest = spokenTicket != null
             input.text.clear()
             if (runCatching { NvidiaCore.history(a).length() }.getOrDefault(0) == 0) feed.removeAllViews()
             bubble("You", prompt, true)
             status.text = "Waiting for NVIDIA…"
             refreshControls()
+            var partialBubble: TextView? = null
             thread(name = "NVIDIA chat") {
-                val result = runCatching { NvidiaCore.chat(a.applicationContext, prompt, reservation = reservation, remember = true) }.getOrNull()
+                val result = runCatching {
+                    NvidiaCore.chat(a.applicationContext, prompt, reservation = reservation, remember = true,
+                        onPartial = { cumulative ->
+                            a.runOnUiThread {
+                                if (actualActive() && ticket == generation && pending) {
+                                    // One genuine pending text bubble, replaced on retry
+                                    // or final history rebuild. Never read unfinished text.
+                                    if (cumulative.isNotEmpty()) {
+                                        val message = partialBubble ?: bubble("Joy", cumulative, false).also { partialBubble = it }
+                                        message.text = cumulative
+                                        (message.parent as? View)?.visibility = View.VISIBLE
+                                        status.text = "Receiving NVIDIA reply…"
+                                        scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+                                    } else partialBubble?.let { it.text = ""; (it.parent as? View)?.visibility = View.GONE }
+                                }
+                            }
+                        })
+                }.getOrNull()
                 requestInFlight.set(false)
                 a.runOnUiThread {
                     if (!actualActive() || ticket != generation) {
@@ -649,8 +774,10 @@ internal object NvidiaChatUi {
                         return@runOnUiThread
                     }
                     pending = false
+                    voiceRequest = false
                     showHistory()
                     if (result == null || !result.ok) {
+                        if (spokenTicket != null) stopVoice()
                         status.text = result?.text ?: "Could not get a response. Check your connection, model access and limits."
                         if (input.text.isEmpty()) input.setText(prompt)
                     } else {
@@ -667,19 +794,57 @@ internal object NvidiaChatUi {
                         lastAnswer = result.text
                         status.text = (result.model?.let { "Answered by $it" } ?: "Reply received") +
                             if (persisted) "" else " · local history not saved"
+                        if (spokenTicket != null) {
+                            if (safeAudioForeground() && voice.reply(spokenTicket)) {
+                                speech.speak(result.text) { completed ->
+                                    if (completed && safeAudioForeground() && voice.spoken(spokenTicket)) {
+                                        status.text = "Ready for your next voice message…"
+                                        refreshControls()
+                                        // Avoid echo and re-check new turn token before opening mic again.
+                                        val nextTicket = voice.ticket
+                                        main.postDelayed({
+                                            if (safeAudioForeground() && voice.isListening(nextTicket)) speech.start()
+                                            else if (voice.isListening(nextTicket)) { stopVoice(); refreshControls() }
+                                        }, 200L)
+                                    } else if (voice.ticket == spokenTicket && voice.active) {
+                                        stopVoice(); status.text = "Voice conversation ended. Reply is available as text."
+                                        refreshControls()
+                                    }
+                                }
+                            } else { stopVoice(); status.text = "Voice stopped. Reply is available as text." }
+                        }
                     }
                     refreshControls()
                 }
             }
         }
+        submitSpokenChat = { prompt, token -> submitChat(prompt, token) }
+        requestScreenshot = capture@{
+            if (!activeAndFocused() || pending || SkydiveForeground.active != null) return@capture
+            clearPermissionRequest(); stopVoice()
+            status.text = "Opening Android screen capture consent…"
+            refreshControls()
+            status.text = if (LocalScreenshotActivity.open(a))
+                "Screen capture uses separate Android consent. Chat and voice remain available."
+            else "Could not open screen capture. Chat and voice remain available."
+            refreshControls()
+        }
+        fun sendMessage() {
+            if (pending) { stopVoice(); stopRequest(); refreshControls(); return }
+            val prompt = input.text.toString().trim()
+            if (prompt.isEmpty()) { status.text = "Enter a message first."; return }
+            if (LocalScreenshotRequest.isExplicit(prompt)) { requestScreenshot(); return }
+            stopVoice()
+            if (phoneMode) reviewCommand(prompt) else submitChat(prompt)
+        }
         body.addView(a.header("Ask AI", "NVIDIA NIM · Joyride") { dialog.dismiss() }, fill, wrap)
         body.addGap(10)
         val modes = LinearLayout(a).apply { orientation = LinearLayout.HORIZONTAL }
         chatTab = a.button("Chat") {
-            if (!pending) { phoneMode = false; showHistory(); status.text = "Ready"; refreshControls() }
+            if (!pending) { clearPermissionRequest(); stopVoice(); phoneMode = false; showHistory(); status.text = "Ready"; refreshControls() }
         }
         phoneTab = a.button("Phone task") {
-            if (!pending) { phoneMode = true; showPhoneHints(); status.text = "Review a phone action"; refreshControls() }
+            if (!pending) { clearPermissionRequest(); stopVoice(); phoneMode = true; showPhoneHints(); status.text = "Review a phone action"; refreshControls() }
         }
         modes.addView(chatTab, LinearLayout.LayoutParams(0, wrap, 1f))
         modes.addView(Space(a), LinearLayout.LayoutParams(a.dp(6), a.dp(1)))
@@ -707,7 +872,7 @@ internal object NvidiaChatUi {
             addView(Space(a), LinearLayout.LayoutParams(a.dp(12), a.dp(1)))
             addView(View(a).apply { setBackgroundColor(0x66ffffff) }, LinearLayout.LayoutParams(a.dp(1), a.dp(24)))
             addView(FrameLayout(a).apply {
-                contentDescription = "Stop local microphone"
+                contentDescription = "Stop voice conversation"
                 isFocusable = true
                 isClickable = true
                 filterTouchesWhenObscured = true
@@ -717,7 +882,7 @@ internal object NvidiaChatUi {
                 }, FrameLayout.LayoutParams(a.dp(18), a.dp(18), Gravity.CENTER))
                 setOnClickListener {
                     stopVoice()
-                    status.text = "Microphone stopped"
+                    status.text = "Voice conversation stopped"
                     refreshControls()
                 }
             }, LinearLayout.LayoutParams(a.dp(48), a.dp(48)))
@@ -726,20 +891,25 @@ internal object NvidiaChatUi {
         body.addView(voicePill, LinearLayout.LayoutParams(wrap, wrap).apply { gravity = Gravity.CENTER_HORIZONTAL })
         val compose = LinearLayout(a).apply { orientation = LinearLayout.HORIZONTAL }
         mic = a.button("Mic") {
-            if (recording) { stopVoice(); status.text = "Microphone stopped"; refreshControls() }
-            else if (SkydiveForeground.active != null)
-                status.text = "Stop the separate ChatGPT voice session before using NVIDIA voice input."
+            if (voice.active || recording) { clearPermissionRequest(); stopVoice(); status.text = "Voice conversation stopped"; refreshControls() }
+            else if (!safeAudioForeground()) status.text = "Return to Joyride and stop any ChatGPT session first."
+            else if (input.text.isNotBlank()) status.text = "Send or clear your typed draft before starting voice."
             else if (a.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                status.text = "Allow microphone access, then tap Mic again. Typing still works."
+                clearPermissionRequest()
+                permissionDeadline = SystemClock.uptimeMillis() + 20_000
+                micCallbacks[a] = { granted ->
+                    if (granted && actualActive() && SystemClock.uptimeMillis() <= permissionDeadline) {
+                        permissionGranted = true
+                        maybeResumeGrantedMic()
+                    } else {
+                        clearPermissionRequest()
+                        if (actualActive()) status.text = "Microphone not enabled. You can type or tap Mic again."
+                    }
+                }
+                status.text = "Allow microphone access to start this voice session."
                 a.requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), micPermission)
-            } else {
-                recording = true
-                status.text = "Listening on this device…"
-                refreshControls()
-                speech.start()
-            }
+            } else startVoice()
         }
-        mic.contentDescription = "Voice input, on-device recognition"
         listen = a.button("Read aloud") {
             if (SkydiveForeground.active != null) status.text = "Stop the ChatGPT voice session first."
             else lastAnswer?.let { speech.speak(it) }
@@ -772,6 +942,11 @@ internal object NvidiaChatUi {
         tools.addView(settingsButton, LinearLayout.LayoutParams(0, wrap, 1f))
         tools.addView(Space(a), LinearLayout.LayoutParams(a.dp(6), a.dp(1)))
         tools.addView(clearChat, LinearLayout.LayoutParams(0, wrap, 1f))
+        tools.addView(Space(a), LinearLayout.LayoutParams(a.dp(6), a.dp(1)))
+        screenshotButton = a.button("Screenshot", action = requestScreenshot).apply {
+            contentDescription = "Take screenshot, requires Android consent"
+        }
+        tools.addView(screenshotButton, LinearLayout.LayoutParams(0, wrap, 1f))
         body.addView(tools, fill, wrap)
         showHistory()
         refreshControls()
@@ -792,8 +967,11 @@ internal object NvidiaChatUi {
         val callbacks = object : Application.ActivityLifecycleCallbacks {
             override fun onActivityPaused(activity: Activity) {
                 if (activity === a) {
+                    val wasVoice = voice.active || recording
                     if (phoneMode && pending) stopRequest()
-                    stopVoice(); refreshControls()
+                    stopVoice()
+                    if (wasVoice) status.text = "Voice conversation stopped while away."
+                    refreshControls()
                 }
             }
             override fun onActivityDestroyed(activity: Activity) {
@@ -802,18 +980,26 @@ internal object NvidiaChatUi {
             override fun onActivityCreated(activity: Activity, state: Bundle?) {}
             override fun onActivityStarted(activity: Activity) {}
             override fun onActivityResumed(activity: Activity) {}
-            override fun onActivityStopped(activity: Activity) {}
+            override fun onActivityStopped(activity: Activity) {
+                if (activity === a) { clearPermissionRequest(); stopVoice() }
+            }
             override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) {}
         }
         a.application.registerActivityLifecycleCallbacks(callbacks)
         val focusListener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { focused ->
             if (!focused) {
+                val wasVoice = voice.active || recording
                 if (phoneMode && pending) stopRequest()
-                stopVoice(); refreshControls()
-            }
+                stopVoice()
+                if (wasVoice) status.text = "Voice conversation stopped while away."
+                refreshControls()
+            } else maybeResumeGrantedMic()
         }
         dialog.setOnDismissListener {
             dismissConfirmation(dialog)
+            clearPermissionRequest()
+            voice.stop()
+            main.removeCallbacks(sessionExpires)
             main.removeCallbacks(awaitPrevious)
             dialog.window?.decorView?.viewTreeObserver?.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(focusListener)
             if (pending) {
